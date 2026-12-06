@@ -168,6 +168,25 @@ class ThinkingBudgetStateHolder:
                 return i
         return -1
 
+    def _find_new(self, state: dict[str, Any], key: str, token_ids: list[int]) -> int:
+        """Search only tokens not searched yet; history is never rescanned."""
+        output = state.get("output_tok_ids", [])
+        scan_offset = state.get("scan_offset", 0)
+        pos, tail = state.get(key, (0, ()))
+        # Output cut below the cursor (sync-KV-load failure): search it again.
+        if tuple(output[pos - len(tail) : pos]) != tail:
+            pos = 0
+        start = max(scan_offset, pos - (len(token_ids) - 1))
+        found = self._find_last_sequence_index(output[start:], token_ids)
+        if found >= 0:
+            return found + start
+        # Async scheduling leaves -1 placeholders at the tail; revisit them.
+        searched = len(output)
+        while searched > start and output[searched - 1] == -1:
+            searched -= 1
+        state[key] = (searched, tuple(output[max(0, searched - 8) : searched]))
+        return -1
+
     def _init_state_entry(
         self, prompt_tok_ids: list[int] | None, thinking_token_budget: int
     ) -> dict[str, Any]:
@@ -237,23 +256,13 @@ class ThinkingBudgetStateHolder:
             return
 
         if state["start_thinking"] == -1:
-            scan_offset = state.get("scan_offset", 0)
-            output_slice = state.get("output_tok_ids", [])[scan_offset:]
-            start_thinking = self._find_last_sequence_index(
-                output_slice, self.think_start_token_ids
+            state["start_thinking"] = self._find_new(
+                state, "start_search_pos", self.think_start_token_ids
             )
-            if start_thinking >= 0:
-                start_thinking += scan_offset
-            state["start_thinking"] = start_thinking
         if state["end_thinking"] == -1:
-            scan_offset = state.get("scan_offset", 0)
-            output_slice = state.get("output_tok_ids", [])[scan_offset:]
-            end_thinking = self._find_last_sequence_index(
-                output_slice, self.think_end_token_ids
+            state["end_thinking"] = self._find_new(
+                state, "end_search_pos", self.think_end_token_ids
             )
-            if end_thinking >= 0:
-                end_thinking += scan_offset
-            state["end_thinking"] = end_thinking
 
         if (
             not state.get("in_end", False)
