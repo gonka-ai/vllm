@@ -23,6 +23,9 @@ class PoCParams:
     debug: bool = False
     # Seed reflections by (block_hash, nonce); prover and validator must match.
     per_nonce_reflection: bool = False
+    # Chain param poc_stronger_rng_enabled: wide decode seeds and routes bound
+    # to the public key; prover and validator must match.
+    poc_stronger_rng: bool = False
 
     def __post_init__(self):
         if self.seq_len <= 0:
