@@ -3,15 +3,20 @@
 """The stock model runner on an Intel Gaudi card.
 
 Select it with ``--worker-cls vllm.v1.worker.hpu_torch_worker.HPUTorchWorker
---enforce-eager --no-async-scheduling``. The card is used as a plain torch
-device: no CUDA graphs, no Triton kernels, attention in torch
-(``torch_paged_attn``). ``VLLM_HPU_TORCH_COMPILE=1`` compiles the forward with
-the Habana backend, one static graph per batch size; the attention calls stay
-outside the graph.
+--enforce-eager``. The card is used as a plain torch device: no CUDA graphs,
+no Triton kernels, attention in torch (``torch_paged_attn``).
+``VLLM_HPU_TORCH_COMPILE=1`` compiles the forward with the Habana backend, one
+static graph per batch size; the attention calls stay outside the graph.
+
+Under async scheduling the output of a step is read from the card in the
+worker's output thread (``_DeferredRunnerOutput``), so the host prepares the
+next step while the card runs this one.
 """
 
 import os
-from contextlib import AbstractContextManager, nullcontext
+import threading
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 import torch
 
@@ -24,9 +29,13 @@ from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.worker import gpu_model_runner
 from vllm.v1.worker.block_table import BlockTable, SlotMappingMode
 from vllm.v1.worker.cpu_model_runner import _torch_cuda_wrapper
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+from vllm.v1.worker.gpu_model_runner import (
+    AsyncGPUModelRunnerOutput,
+    GPUModelRunner,
+)
 from vllm.v1.worker.gpu_worker import (
     Worker,
     _num_workspace_lanes,
@@ -78,8 +87,100 @@ def _attn_backend(cls, *args, **kwargs) -> str:
     return _ATTN_BACKEND
 
 
+class _NoEvent:
+    """In place of a CUDA event: a copy to or from the card is done when the
+    call returns, so there is nothing to wait on."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def record(self) -> None:
+        pass
+
+    def synchronize(self) -> None:
+        pass
+
+
+class _CopyOnWait(_NoEvent):
+    """In place of the event of a copy to the host: the card has no stream to
+    start the copy on, so the first wait makes it."""
+
+    def __init__(self, host: torch.Tensor, card: torch.Tensor) -> None:
+        self._copy: tuple[torch.Tensor, torch.Tensor] | None = (host, card)
+        self._lock = threading.Lock()
+
+    def synchronize(self) -> None:
+        # The tensors were made in inference mode; the output thread is not.
+        with self._lock, torch.inference_mode():
+            if self._copy is not None:
+                host, card = self._copy
+                host.copy_(card)
+                self._copy = None
+
+
+class _DeferredRunnerOutput(AsyncGPUModelRunnerOutput):
+    """The output of a step, read from the card when it is asked for.
+
+    ``get_output`` runs in the worker's output thread and waits for the
+    forward there, while the host prepares the next step."""
+
+    def __init__(
+        self,
+        model_runner_output,
+        sampled_token_ids: torch.Tensor,
+        logprobs_tensors,
+        invalid_req_indices: list[int],
+        async_output_copy_stream,
+        vocab_size: int,
+        routed_experts=None,
+        check_ep_fault: bool = False,
+        num_nans: torch.Tensor | None = None,
+    ) -> None:
+        self._model_runner_output = model_runner_output
+        self._invalid_req_indices = invalid_req_indices
+        self._sampled_token_ids = sampled_token_ids
+        self.vocab_size = vocab_size
+        self._logprobs_tensors = logprobs_tensors
+        self._routed_experts = routed_experts
+        self._num_nans = num_nans
+        self._has_fault = None
+        self.sampled_token_ids_cpu = torch.empty(
+            sampled_token_ids.shape, dtype=sampled_token_ids.dtype
+        )
+        self.async_copy_ready_event = _CopyOnWait(
+            self.sampled_token_ids_cpu, sampled_token_ids
+        )
+
+    def get_output(self):
+        self.async_copy_ready_event.synchronize()
+        logprobs, routed = self._logprobs_tensors, self._routed_experts
+        self._logprobs_tensors_cpu = logprobs.to_cpu_nonblocking() if logprobs else None
+        self._routed_experts_cpu = (
+            None if routed is None else routed.to_cpu_nonblocking()
+        )
+        nans = self._num_nans
+        self._num_nans_cpu = None if nans is None else nans.cpu()
+        return super().get_output()
+
+
+@contextmanager
+def _no_cuda_events() -> Iterator[None]:
+    """_torch_cuda_wrapper, and no torch.cuda.Event either: the runner makes
+    one of those under async scheduling."""
+    with _torch_cuda_wrapper():
+        stock = torch.cuda.Event
+        torch.cuda.Event = _NoEvent  # type: ignore[misc,assignment]
+        try:
+            yield
+        finally:
+            torch.cuda.Event = stock  # type: ignore[misc]
+
+
 def _use_torch_kernels() -> None:
     """Swap the pieces that need a kernel the card does not have."""
+    gpu_model_runner.AsyncGPUModelRunnerOutput = (  # type: ignore[misc]
+        _DeferredRunnerOutput
+    )
     platform = type(current_platform)
     platform.get_attn_backend_cls = classmethod(  # type: ignore[method-assign,assignment]
         _attn_backend
@@ -104,7 +205,7 @@ def _use_torch_kernels() -> None:
 
 class HPUTorchModelRunner(GPUModelRunner):
     def __init__(self, vllm_config, device: torch.device):
-        with _torch_cuda_wrapper():
+        with _no_cuda_events():
             super().__init__(vllm_config, device)
         self.use_cuda_graph = False
         self.cascade_attn_enabled = False
