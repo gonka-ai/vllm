@@ -9,6 +9,7 @@ from typing import Any
 
 from gonka_poc.mixed.admission import poc_step_tokens
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -1100,6 +1101,7 @@ class Scheduler(SchedulerInterface):
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
+            poc_prefill_tokens = 0
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
             # Async loads started this step: newer than any block-holder.
@@ -1508,6 +1510,19 @@ class Scheduler(SchedulerInterface):
                 if num_new_tokens == 0 and request.poc_params is not None:
                     skip_request(request_queue)
                     continue
+                if request.poc_params is not None:
+                    # Bound the PoC prompt tokens per step: a larger step picks
+                    # other kernel tactics and the decode chain then depends on
+                    # how the prompts were batched. The first row always goes.
+                    cap = envs.VLLM_POC_PREFILL_STEP_TOKENS
+                    if (
+                        cap
+                        and poc_prefill_tokens
+                        and (poc_prefill_tokens + num_new_tokens > cap)
+                    ):
+                        skip_request(request_queue)
+                        continue
+                    poc_prefill_tokens += num_new_tokens
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid

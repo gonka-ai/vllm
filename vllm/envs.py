@@ -259,6 +259,7 @@ if TYPE_CHECKING:
     VLLM_BEAM_ALWAYS_CONSTRAIN_OUTPUT: bool = True
     VLLM_MQ_MAX_CHUNK_BYTES_MB: int = 16
     VLLM_MQ_MAX_CHUNKS: int | None = None
+    VLLM_POC_PREFILL_STEP_TOKENS: int = 1024
     VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: int = 300
     VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS: int = 5
     VLLM_KV_CACHE_LAYOUT: (
@@ -1958,6 +1959,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.environ["VLLM_MQ_MAX_CHUNKS"])
         if "VLLM_MQ_MAX_CHUNKS" in os.environ
         else None
+    ),
+    # gonka PoC: most PoC prompt tokens prefilled in one step (0 = no cap).
+    # Larger steps switch MiniMax-M3 to other kernel tactics, and the decode
+    # chain then depends on how the prompts were batched.
+    "VLLM_POC_PREFILL_STEP_TOKENS": lambda: int(
+        os.getenv("VLLM_POC_PREFILL_STEP_TOKENS", "1024")
     ),
     # Timeout in seconds for execute_model RPC calls in multiprocessing
     # executor (only applies when TP > 1).
