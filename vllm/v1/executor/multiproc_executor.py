@@ -203,6 +203,9 @@ class MultiprocExecutor(Executor):
                 self.world_size,
                 self.local_world_size,
                 max_chunk_bytes=max_chunk_bytes,
+                # Deeper rings keep a slow reader from stalling the writer
+                # until the engine is declared dead (Kimi-K2.6, TP=4).
+                max_chunks=envs.VLLM_MQ_MAX_CHUNKS or 10,
                 connect_ip=mq_connect_ip,
                 enable_shm_tensor_arena=(self.parallel_config.enable_shm_tensor_arena),
             )
@@ -522,7 +525,9 @@ class MultiprocExecutor(Executor):
         def get_response():
             responses = []
             has_failure = False
-
+            # Drain every rank before raising: a queued failure would answer
+            # the next call.
+            failure_msg: str | None = None
             for mq in response_mqs:
                 dequeue_timeout = (
                     None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -537,7 +542,9 @@ class MultiprocExecutor(Executor):
                         not self.vllm_config.parallel_config.enable_fault_tolerance
                         or self.is_failed
                     ):
-                        raise RuntimeError("Worker failed with KV connector output")
+                        if failure_msg is None:
+                            failure_msg = "Worker failed with KV connector output"
+                        continue
                     has_failure = True
                     assert isinstance(result, KVConnectorOutput)
                     responses.append(result)
@@ -546,13 +553,18 @@ class MultiprocExecutor(Executor):
                         not self.vllm_config.parallel_config.enable_fault_tolerance
                         or self.is_failed
                     ):
-                        raise RuntimeError(
-                            f"Worker failed with error '{result}', please check the"
-                            " stack trace above for the root cause"
-                        )
+                        if failure_msg is None:
+                            failure_msg = (
+                                f"Worker failed with error '{result}', please check"
+                                " the stack trace above for the root cause"
+                            )
+                        continue
                     has_failure = True
                 else:
                     responses.append(result)
+
+            if failure_msg is not None:
+                raise RuntimeError(failure_msg)
 
             if has_failure:
                 kv_connector_outputs: list[KVConnectorOutput | None] = []

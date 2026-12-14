@@ -7,6 +7,8 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+from gonka_poc.mixed.admission import poc_step_tokens
+
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -55,7 +57,12 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
-from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
+from vllm.v1.engine import (
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreOutputs,
+    FinishReason,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
@@ -812,6 +819,13 @@ class Scheduler(SchedulerInterface):
         ):
             defer_prefills = True
 
+        # While PoC rows are live, chat requests get no tokens and are not
+        # admitted, so each step of a nonce runs on the PoC rows alone. They keep
+        # their KV and resume afterwards, unless a PoC row needs their slot or KV.
+        poc_gate = self._poc_rows_waiting() or any(
+            r.poc_params is not None for r in self.running
+        )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -820,7 +834,8 @@ class Scheduler(SchedulerInterface):
                 break
 
             if (
-                request.num_output_placeholders > 0
+                request.poc_params is None
+                and request.num_output_placeholders > 0
                 # This is (num_computed_tokens + 1) - (num_output_placeholders - 1).
                 # Since output placeholders are also included in the computed tokens
                 # count, we subtract (num_output_placeholders - 1) to remove any draft
@@ -844,6 +859,10 @@ class Scheduler(SchedulerInterface):
             if defer_prefills and request.is_prefill_chunk:
                 # DP prefill balancing: defer this in-progress prefill chunk to a
                 # cadence-aligned step; decodes still run to fill this step.
+                req_index += 1
+                continue
+
+            if poc_gate and request.poc_params is None:
                 req_index += 1
                 continue
 
@@ -909,6 +928,13 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = self._reserve_prefill_lookahead(
                 request, request.num_computed_tokens, num_new_tokens
             )
+
+            # PoC row: atomic prefill (all of seq_len or wait), one token per
+            # decode step.
+            num_new_tokens = poc_step_tokens(request, num_new_tokens, token_budget)
+            if num_new_tokens == 0 and request.poc_params is not None:
+                req_index += 1
+                continue
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -1098,6 +1124,14 @@ class Scheduler(SchedulerInterface):
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
+                if (
+                    num_running >= self.max_num_active_reqs
+                    and token_budget > 0
+                    and self._poc_rows_waiting()
+                    and self._preempt_paused_chat(scheduled_timestamp)
+                ):
+                    # A paused chat row held the slot a waiting PoC row needs.
+                    continue
                 loads_only = (
                     num_running >= self.max_num_active_reqs or token_budget <= 0
                 )
@@ -1120,6 +1154,10 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if poc_gate and request.poc_params is None:
+                    skip_request(request_queue)
+                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1465,6 +1503,12 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
+                # PoC row: atomic prefill (all of seq_len or wait for a later step).
+                num_new_tokens = poc_step_tokens(request, num_new_tokens, token_budget)
+                if num_new_tokens == 0 and request.poc_params is not None:
+                    skip_request(request_queue)
+                    continue
+
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
                 # mismatching local and remote block counts.
@@ -1526,6 +1570,10 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    if request.poc_params is not None and self._preempt_paused_chat(
+                        scheduled_timestamp
+                    ):
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1918,6 +1966,35 @@ class Scheduler(SchedulerInterface):
         # Put the request back to the waiting queue.
         self.waiting.prepend_request(request)
         self.reset_preempted_req_ids.add(request.request_id)
+
+    def _poc_rows_waiting(self) -> bool:
+        # Rows skipped earlier in this step are not counted: they cannot be
+        # admitted until the next step, so preempting chat for them is wasted.
+        return any(
+            r.poc_params is not None
+            for queue in (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
+            for r in queue
+        )
+
+    def _preempt_paused_chat(self, timestamp: float) -> bool:
+        """Preempt the lowest-priority chat request to make room for a PoC row.
+
+        Chat requests are paused while PoC rows are live, so without this a
+        waiting PoC row would wait forever on a slot or KV they hold.
+        """
+        chats = [
+            r
+            for r in self.running
+            if r.poc_params is None and self._request_blocks_can_be_freed(r)
+        ]
+        if not chats:
+            return False
+        victim = max(chats, key=lambda r: (r.priority, r.arrival_time))
+        self.running.remove(victim)
+        self._preempt_request(
+            victim, timestamp, drop_stale_output=self.requires_kv_delivery
+        )
+        return True
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         # Advance the number of computed tokens for the request AFTER
@@ -2414,7 +2491,54 @@ class Scheduler(SchedulerInterface):
             if output_is_stale and request.drop_stale_output:
                 continue
 
-            req_index = model_runner_output.req_id_to_index[req_id]
+            if request.poc_params is not None:
+                # PoC finish = artifact presence (emit-once).
+                if request.num_output_placeholders > 0:
+                    request.num_output_placeholders -= 1
+                poc_outputs = getattr(model_runner_output, "poc_outputs", None)
+                poc_obj = poc_outputs.get(req_id) if poc_outputs else None
+                if poc_obj is None:
+                    continue
+                poc_payload = {
+                    "nonce": poc_obj.nonce,
+                    "vector_b64": poc_obj.vector_b64,
+                    "k_points_steps": getattr(poc_obj, "k_points_steps", []),
+                    "n_sphere_mismatches": getattr(poc_obj, "n_sphere_mismatches", -1),
+                    "sph_indices_steps": getattr(poc_obj, "sph_indices_steps", []),
+                    "sph_values_steps": getattr(poc_obj, "sph_values_steps", []),
+                    "n_nan_steps": getattr(poc_obj, "n_nan_steps", 0),
+                    "mismatch_margin_max": getattr(poc_obj, "mismatch_margin_max", 0.0),
+                }
+                # Under async scheduling the artifact can land after the row
+                # was preempted: it then sits in the waiting queue and must be
+                # removed from there, or the next schedule() trips on a
+                # finished request.
+                status_before_stop = request.status
+                request.status = RequestStatus.FINISHED_STOPPED
+                self._free_request(request)
+                if status_before_stop == RequestStatus.RUNNING:
+                    stopped_running_reqs.add(request)
+                else:
+                    stopped_preempted_reqs.add(request)
+                outputs[request.client_index].append(
+                    EngineCoreOutput(
+                        request_id=req_id,
+                        new_token_ids=[],
+                        finish_reason=FinishReason.STOP,
+                        poc_output=poc_payload,
+                        events=request.take_events(),
+                        trace_headers=request.trace_headers,
+                    )
+                )
+                continue
+
+            req_index = model_runner_output.req_id_to_index.get(req_id)
+            if req_index is None:
+                # Async-scheduling race: the request is in num_scheduled_tokens
+                # but the model runner produced no output for it this step
+                # (aborted or preempted between schedule and execution). Skip
+                # it instead of crashing EngineCore with a KeyError.
+                continue
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
             )
