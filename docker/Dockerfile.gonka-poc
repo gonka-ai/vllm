@@ -1,0 +1,55 @@
+# The Gonka PoC image for MiniMax-M3.1: vLLM main b46907cce0 (the last commit with
+# the V1 model runner, and M3.1-capable) from its nightly wheel, the decode-PoC
+# residual of this tree, and the gonka-poc plugin. No official image exists for that
+# commit. CUDA 13.5: the recipe's NVFP4 KV cache JIT-compiles kernels that need
+# nvcc >= 13.4.
+#
+#   docker build -f docker/Dockerfile.gonka-poc -t vllm-poc:0.33 .
+
+ARG BASE_IMAGE=nvidia/cuda:13.5.1-devel-ubuntu24.04
+FROM ${BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    UV_BREAK_SYSTEM_PACKAGES=1
+
+# FlashInfer JIT-compiles kernels on first boot and needs the Python headers. pip
+# comes from get-pip, as in the official vLLM image, so that later layers can
+# upgrade it.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3.12 python3.12-dev python3.12-venv git curl ca-certificates libnuma1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://bootstrap.pypa.io/get-pip.py | python3 - --no-cache-dir \
+    && python3 -m pip install --no-cache-dir uv
+
+# vLLM with the kernels of the commit this tree is based on, torch for CUDA 13.2.
+ARG VLLM_COMMIT=b46907cce0f702eec703bbdac5c5f984cbd2be40
+ARG VLLM_WHEEL=vllm-0.33.0rc1.dev1018%2Bgb46907cce-cp38-abi3-manylinux_2_28_x86_64.whl
+RUN uv pip install --system --no-cache --torch-backend=cu132 \
+        "https://wheels.vllm.ai/${VLLM_COMMIT}/${VLLM_WHEEL}"
+
+# The plugin reaches workers over collective_rpc with payloads msgpack cannot
+# encode.
+ENV VLLM_ALLOW_INSECURE_SERIALIZATION=1
+# Deeper shm broadcast rings (~1.3 GiB more /dev/shm per engine).
+ENV VLLM_MQ_MAX_CHUNKS=64
+
+# Overlay the residual .py files on the installed package of the same version.
+ARG EXPECTED_VLLM_VERSION=0.33.0
+COPY ./vllm /tmp/vllm-src
+RUN INSTALLED=$(python3 -c "import vllm; print(vllm.__version__)") \
+    && case "$INSTALLED" in "${EXPECTED_VLLM_VERSION}"*) ;; \
+         *) echo "ERROR: base image ships vllm $INSTALLED, residual targets ${EXPECTED_VLLM_VERSION}"; exit 1 ;; \
+       esac \
+    && VLLM_DIR=$(python3 -c "import vllm, os; print(os.path.dirname(vllm.__file__))") \
+    && cd /tmp/vllm-src \
+    && find . -name "*.py" | tar -cf - -T - | tar -xf - -C "$VLLM_DIR/" \
+    && rm -rf /tmp/vllm-src
+
+# The plugin, pinned to a tag.
+ARG GONKA_POC_REPO=gonka-ai/gonka-vllm-plugins
+ARG GONKA_POC_REF=v0.2.3-rc1
+RUN pip install --no-cache-dir --no-deps \
+      "gonka-poc @ https://github.com/${GONKA_POC_REPO}/archive/refs/tags/${GONKA_POC_REF}.tar.gz" \
+    && pip install --no-cache-dir "aiohttp>=3.9" "scipy>=1.10"
