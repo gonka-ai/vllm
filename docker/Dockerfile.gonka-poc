@@ -11,17 +11,17 @@ FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
-    UV_BREAK_SYSTEM_PACKAGES=1
+    UV_BREAK_SYSTEM_PACKAGES=1 \
+    UV_HTTP_TIMEOUT=600 \
+    UV_HTTP_RETRIES=10
 
-# FlashInfer JIT-compiles kernels on first boot and needs the Python headers. pip
-# comes from get-pip, as in the official vLLM image, so that later layers can
-# upgrade it.
+# FlashInfer JIT-compiles kernels on first boot and needs the Python headers. A
+# pip installed over Ubuntu's own, so that later layers can upgrade it.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3.12 python3.12-dev python3.12-venv git curl ca-certificates libnuma1 \
+        python3.12 python3.12-dev python3.12-venv python3-pip git curl ca-certificates libnuma1 \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL https://bootstrap.pypa.io/get-pip.py | python3 - --no-cache-dir \
-    && python3 -m pip install --no-cache-dir uv
+    && python3 -m pip install --no-cache-dir --ignore-installed pip uv
 
 # vLLM with the kernels of the commit this tree is based on, torch for CUDA 13.2.
 ARG VLLM_COMMIT=b46907cce0f702eec703bbdac5c5f984cbd2be40
