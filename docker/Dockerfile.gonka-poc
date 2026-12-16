@@ -25,14 +25,18 @@ RUN apt-get update \
 
 # vLLM with the kernels of the commit this tree is based on, torch for CUDA 13.2.
 # The cu132 index has no torchaudio: resolving across it and PyPI picks torch and
-# torchvision +cu132 and the wheel's torchaudio pin from PyPI.
+# torchvision +cu132 and the wheel's torchaudio pin from PyPI, a CUDA 13.0 build
+# that refuses to load next to torch 13.2 and breaks transformers' import. It is
+# removed: no model this image serves needs audio.
 ARG VLLM_COMMIT=b46907cce0f702eec703bbdac5c5f984cbd2be40
 ARG VLLM_WHEEL=vllm-0.33.0rc1.dev1018%2Bgb46907cce-cp38-abi3-manylinux_2_28_x86_64.whl
 RUN uv pip install --system --no-cache \
         --extra-index-url https://download.pytorch.org/whl/cu132 \
         --index-strategy unsafe-best-match \
         "https://wheels.vllm.ai/${VLLM_COMMIT}/${VLLM_WHEEL}" \
-    && python3 -c "import torch; assert torch.__version__ == '2.14.0+cu132', torch.__version__"
+    && uv pip uninstall --system torchaudio \
+    && python3 -c "import torch; assert torch.__version__ == '2.14.0+cu132', torch.__version__" \
+    && python3 -c "import vllm.transformers_utils.config"
 
 # The plugin reaches workers over collective_rpc with payloads msgpack cannot
 # encode.
