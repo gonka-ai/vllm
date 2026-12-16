@@ -24,9 +24,11 @@ RUN apt-get update \
     && python3 -m pip install --no-cache-dir --ignore-installed pip uv
 
 # vLLM with the kernels of the commit this tree is based on, torch for CUDA 13.2.
+# The cu132 index has no torchaudio, so the wheel's torchaudio pin comes from PyPI.
 ARG VLLM_COMMIT=b46907cce0f702eec703bbdac5c5f984cbd2be40
 ARG VLLM_WHEEL=vllm-0.33.0rc1.dev1018%2Bgb46907cce-cp38-abi3-manylinux_2_28_x86_64.whl
 RUN uv pip install --system --no-cache --torch-backend=cu132 \
+        --index-strategy unsafe-best-match \
         "https://wheels.vllm.ai/${VLLM_COMMIT}/${VLLM_WHEEL}"
 
 # The plugin reaches workers over collective_rpc with payloads msgpack cannot
