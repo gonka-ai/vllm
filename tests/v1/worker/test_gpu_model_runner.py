@@ -405,6 +405,25 @@ def test_sample_tokens_skips_pp_group_lookup_without_async_scheduling(
     assert output in (EMPTY_MODEL_RUNNER_OUTPUT, None)
 
 
+def test_empty_step_reports_finished_requests_to_the_poc_bridge():
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.execute_model_state = None
+    runner.speculative_config = None
+    runner.parallel_config = SimpleNamespace(
+        distributed_executor_backend="mp", data_parallel_size=1
+    )
+    runner.synchronize_input_prep = nullcontext
+    runner._update_states = Mock(return_value=None)
+    runner._poc_bridge = Mock()
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.finished_req_ids = {"poc-1"}
+
+    output = GPUModelRunner.execute_model(runner, scheduler_output)
+
+    assert output is EMPTY_MODEL_RUNNER_OUTPUT
+    runner._poc_bridge.pre_step.assert_called_once_with(scheduler_output)
+
+
 def test_select_common_block_size_no_valid_option():
     backend_a = _make_mock_backend_for_kernel_block_size([64])
     backend_b = _make_mock_backend_for_kernel_block_size([MultipleOf(16)])

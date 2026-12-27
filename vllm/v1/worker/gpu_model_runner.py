@@ -4253,6 +4253,9 @@ class GPUModelRunner(
                     return make_empty_encoder_model_runner_output(scheduler_output)
 
             if not num_scheduled_tokens:
+                # Aborting the last PoC rows leaves a step that only reports them
+                # as finished. The bridge must see it, or it keeps their state.
+                self._poc_bridge.pre_step(scheduler_output)
                 if (
                     self.parallel_config.distributed_executor_backend
                     == "external_launcher"
