@@ -117,7 +117,7 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
         ),
     )
 
-    runner = _make_runner(is_last_pp_rank=False)
+    runner = _make_runner(is_last_pp_rank=False, use_pp=True)
     mrv2.GPUModelRunner.load_model(runner)
 
     assert runner.model is model
@@ -145,7 +145,7 @@ def test_v2_load_model_with_dummy_weights_skips_eplb_registration(monkeypatch):
     )
     monkeypatch.setattr(eplb, "get_mixture_of_experts_model", lambda model: model)
 
-    runner = _make_runner(is_last_pp_rank=False)
+    runner = _make_runner(is_last_pp_rank=False, use_pp=True)
     mrv2.GPUModelRunner.load_model(runner, load_dummy_weights=True)
 
     assert runner.load_config.load_format == "dummy"

@@ -74,6 +74,9 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    # Uncompiled forward only: this graph carries the decode-PoC transforms, the
+    # others run the bare model. A compiled forward has them in every graph.
+    poc: bool = False
 
 
 def make_cudagraph_stats(
@@ -148,8 +151,10 @@ class CudaGraphManager:
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        poc_graphs: bool = False,
     ):
         self.vllm_config = vllm_config
+        self.poc_graphs = poc_graphs
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
@@ -181,6 +186,8 @@ class CudaGraphManager:
         self._capture_mem_samples: list[int] | None = None
 
         self._candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
+        # Same, for steps that hold decode-PoC rows.
+        self._poc_candidates: dict[tuple[int, int], list[BatchExecutionDescriptor]] = {}
         self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
 
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
@@ -364,15 +371,35 @@ class CudaGraphManager:
                 if ubatch_desc is not None:
                     descs_by_mode[mixed_mode].append(ubatch_desc)
 
+        if self.poc_graphs and decode_mode == CUDAGraphMode.FULL:
+            # PoC rows decode one token per step whatever the speculator does.
+            # Their prefill (whole prompts, no graph that large) runs eager.
+            for num_tokens in capture_sizes:
+                if num_tokens <= self.max_num_reqs:
+                    descs_by_mode[decode_mode].append(
+                        BatchExecutionDescriptor(
+                            cg_mode=decode_mode,
+                            num_tokens=num_tokens,
+                            num_reqs=num_tokens,
+                            uniform_token_count=1,
+                            poc=True,
+                        )
+                    )
+
         for mode, descs in descs_by_mode.items():
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
 
         for mode in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
             mode_descs = tuple(reversed(descs_by_mode.get(mode, [])))
-            for num_active_loras in self.lora_capture_cases:
+            for num_active_loras, (poc, candidates) in product(
+                self.lora_capture_cases,
+                ((False, self._candidates), (True, self._poc_candidates)),
+            ):
                 lora_descs = [
-                    d for d in mode_descs if d.num_active_loras == num_active_loras
+                    d
+                    for d in mode_descs
+                    if d.num_active_loras == num_active_loras and d.poc == poc
                 ]
                 current_range_start = 0
                 # Dynamic speculative decoding can produce multiple graphs with the same
@@ -381,7 +408,7 @@ class CudaGraphManager:
                     matching = list(group)
                     for i in range(current_range_start, num_tokens + 1):
                         key = (i, num_active_loras)
-                        self._candidates.setdefault(key, []).extend(matching)
+                        candidates.setdefault(key, []).extend(matching)
                     current_range_start = num_tokens + 1
 
     def needs_capture(self) -> bool:
@@ -490,7 +517,11 @@ class CudaGraphManager:
     def captured_token_counts(self) -> list[int]:
         """Sorted token counts with a captured graph, ignoring LoRA variants."""
         return sorted(
-            {desc.num_tokens for desc in self.graphs if desc.num_active_loras == 0}
+            {
+                desc.num_tokens
+                for desc in self.graphs
+                if desc.num_active_loras == 0 and not desc.poc
+            }
         )
 
     def dispatch(
@@ -501,13 +532,17 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        poc: bool = False,
     ) -> BatchExecutionDescriptor:
         """Find matching cudagraph descriptor from priority-ordered candidates."""
 
         effective_loras = self._resolve_effective_loras(num_active_loras)
+        # A compiled forward keeps one graph set, traced with the PoC transforms.
+        poc = poc and self.poc_graphs
+        candidates = self._poc_candidates if poc else self._candidates
         key = (num_tokens, effective_loras)
-        if self._graphs_captured and num_tokens > 0 and key in self._candidates:
-            for desc in self._candidates[key]:
+        if self._graphs_captured and num_tokens > 0 and key in candidates:
+            for desc in candidates[key]:
                 if _is_compatible(
                     desc,
                     num_reqs,
@@ -524,6 +559,7 @@ class CudaGraphManager:
             num_reqs=num_reqs,
             num_active_loras=effective_loras,
             num_ubatches=num_ubatches,
+            poc=poc,
         )
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor):
@@ -567,6 +603,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        poc_graphs: bool = False,
     ):
         super().__init__(
             vllm_config,
@@ -576,6 +613,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            poc_graphs=poc_graphs,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -596,6 +634,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        poc_hook: Callable[[bool], bool] | None = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
@@ -711,6 +750,10 @@ class ModelCudaGraphManager(CudaGraphManager):
             input_buffers.is_padding.fill_(True)
 
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
+                # Uncompiled forward: the graph carries the PoC transforms iff its
+                # descriptor says so. A compiled forward always carries them.
+                if poc_hook is not None:
+                    poc_hook(desc.poc)
                 batch_descriptor = None
                 if cg_mode == CUDAGraphMode.PIECEWISE:
                     batch_descriptor = BatchDescriptor(
@@ -745,6 +788,8 @@ class ModelCudaGraphManager(CudaGraphManager):
             return forward_fn
 
         super().capture(create_forward_fn, progress_bar_desc)
+        if poc_hook is not None:
+            poc_hook(False)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor

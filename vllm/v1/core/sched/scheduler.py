@@ -672,6 +672,15 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            # A PoC row decodes one position per step and never drafts, so it
+            # reserves neither input slots nor KV for drafts.
+            row_draft_slots = draft_slots
+            row_lookahead = self.num_lookahead_tokens
+            if request.poc_params is not None:
+                row_draft_slots = row_lookahead = 0
+                # Async scheduling sets draft placeholders after every step.
+                request.spec_token_ids = []
+
             num_new_tokens = (
                 request.num_tokens_with_spec
                 + request.num_output_placeholders
@@ -680,7 +689,7 @@ class Scheduler(SchedulerInterface):
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
             num_new_tokens = min(
-                num_new_tokens, token_budget, input_budget - draft_slots
+                num_new_tokens, token_budget, input_budget - row_draft_slots
             )
 
             # Make sure the input position does not exceed the max model len.
@@ -755,7 +764,7 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=row_lookahead,
                     )
 
                     if new_blocks is not None:
@@ -793,7 +802,9 @@ class Scheduler(SchedulerInterface):
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
-                            input_budget += restored + draft_slots
+                            input_budget += restored + (
+                                draft_slots if preempted_req.poc_params is None else 0
+                            )
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(
@@ -831,7 +842,7 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
-            input_budget -= num_new_tokens + draft_slots
+            input_budget -= num_new_tokens + row_draft_slots
             req_index += 1
 
             # Speculative decode related.
@@ -1081,6 +1092,7 @@ class Scheduler(SchedulerInterface):
                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
+                        and request.poc_params is None
                         and not prefill_scheduled
                         and (scheduled_running_reqs or num_computed_tokens > 0)
                     ):
@@ -1175,7 +1187,9 @@ class Scheduler(SchedulerInterface):
                 # mismatching local and remote block counts.
                 limit_lookahead_tokens = load_kv_async and self.num_lookahead_tokens > 0
                 effective_lookahead_tokens = (
-                    0 if limit_lookahead_tokens else self.num_lookahead_tokens
+                    0
+                    if limit_lookahead_tokens or request.poc_params is not None
+                    else self.num_lookahead_tokens
                 )
 
                 # Determine if we need to allocate cross-attention blocks.
@@ -1306,7 +1320,9 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
-                input_budget -= num_new_tokens + draft_slots
+                input_budget -= num_new_tokens + (
+                    draft_slots if request.poc_params is None else 0
+                )
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 if pad_spec_decode:
@@ -2533,6 +2549,9 @@ class Scheduler(SchedulerInterface):
                 # Ignore draft tokens for prefill chunks.
                 if request.spec_token_ids:
                     request.spec_token_ids = []
+                continue
+
+            if request.poc_params is not None:
                 continue
 
             # Add newly generated spec token ids to the request.
