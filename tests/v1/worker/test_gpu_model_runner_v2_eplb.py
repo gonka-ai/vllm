@@ -149,7 +149,7 @@ def test_v2_load_model_registers_moe_with_eplb(monkeypatch):
         ),
     )
 
-    runner = _make_runner(is_last_pp_rank=False)
+    runner = _make_runner(is_last_pp_rank=False, use_pp=True)
     mrv2.GPUModelRunner.load_model(runner)
 
     assert runner.model is model
@@ -177,7 +177,7 @@ def test_v2_load_model_with_dummy_weights_defers_eplb_async_loop(monkeypatch):
     )
     monkeypatch.setattr(eplb, "get_mixture_of_experts_model", lambda model: model)
 
-    runner = _make_runner(is_last_pp_rank=False)
+    runner = _make_runner(is_last_pp_rank=False, use_pp=True)
     mrv2.GPUModelRunner.load_model(runner, load_dummy_weights=True)
 
     assert runner.load_config.load_format == "dummy"
@@ -244,6 +244,7 @@ def test_v2_load_model_registers_dspark_speculator_when_supported(monkeypatch):
     speculator = FakeDSparkSpeculator()
     runner = _make_runner(
         is_last_pp_rank=False,
+        use_pp=True,
         speculative_config=fake_speculative_config(
             method="dspark",
             draft_model_config=draft_model_config,

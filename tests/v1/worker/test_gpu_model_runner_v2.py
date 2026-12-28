@@ -61,6 +61,7 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
+        _poc_bridge=None,
     )
     runner.gather_batch_req_state.return_value = (
         SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
@@ -515,6 +516,7 @@ def _make_capture_runner(
     monkeypatch.setattr(runner, "maybe_setup_dummy_loras", _no_dummy_loras)
     runner.speculator = None
     runner.adaptive_verification = None
+    runner._poc_bridge = None
     runner.model = None
     runner.input_buffers = object()
     runner.pcp_manager = None
