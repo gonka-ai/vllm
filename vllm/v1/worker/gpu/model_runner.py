@@ -2286,6 +2286,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch.positions,
                 scheduler_output.total_num_scheduled_tokens,
                 batch_view=(input_batch.num_reqs, input_batch.req_ids),
+                inputs_embeds=model_inputs["inputs_embeds"],
             )
 
         # Run model.
