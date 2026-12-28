@@ -1443,7 +1443,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # sampling and prompt-logprobs state of the last request in it.
                 neutral = SamplingParams(temperature=0.0, max_tokens=1)
                 assert self.sampler is not None
-                self.sampler.add_request(req_index, prompt_len, neutral)
+                self.sampler.add_request(req_index, neutral)
                 assert self.prompt_logprobs_worker is not None
                 self.prompt_logprobs_worker.add_request(req_id, req_index, neutral)
 

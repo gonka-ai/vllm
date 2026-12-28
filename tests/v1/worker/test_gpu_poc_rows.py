@@ -144,8 +144,8 @@ def test_poc_row_resets_the_sampling_state_of_its_slot():
         runner, SimpleNamespace(scheduled_new_reqs=[_new_request("b")])
     )
 
-    (index, prompt_len, params), _ = runner.sampler.add_request.call_args
-    assert (index, prompt_len) == (1, 256)
+    (index, params), _ = runner.sampler.add_request.call_args
+    assert index == 1
     assert params.prompt_logprobs is None and params.logprobs is None
     runner.prompt_logprobs_worker.add_request.assert_called_once_with("b", 1, params)
 
