@@ -196,6 +196,7 @@ class MultiprocExecutor(Executor):
                 self.world_size,
                 self.local_world_size,
                 max_chunk_bytes=max_chunk_bytes,
+                max_chunks=envs.VLLM_MQ_MAX_CHUNKS or 10,
                 connect_ip=mq_connect_ip,
                 enable_shm_tensor_arena=(self.parallel_config.enable_shm_tensor_arena),
             )

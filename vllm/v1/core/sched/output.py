@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
     from vllm.lora.request import LoRARequest
     from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
+    from vllm.poc.poc_params import PoCParams
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -57,6 +58,7 @@ class NewRequestData:
     prompt_embeds: "torch.Tensor | None" = None
     prompt_is_token_ids: list[bool] | None = None
     prompt_embeds_offset: int = 0
+    poc_params: "PoCParams | None" = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
 
@@ -92,6 +94,7 @@ class NewRequestData:
             prompt_embeds=prompt_embeds,
             prompt_is_token_ids=is_token_ids,
             prompt_embeds_offset=offset,
+            poc_params=request.poc_params,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
         )

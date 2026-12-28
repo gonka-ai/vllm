@@ -252,6 +252,7 @@ class XgrammarGrammar(StructuredOutputGrammar):
         default_factory=lambda: 0, repr=False, hash=False, init=False
     )
     _is_terminated: bool = field(default=False, repr=False, hash=False)
+    _grammar_failed: bool = field(default=False, repr=False, hash=False)
 
     def accept_tokens(self, request_id: str, tokens: list[int]) -> bool:
         """Accepts a list of tokens and advances the FSM.
@@ -259,16 +260,27 @@ class XgrammarGrammar(StructuredOutputGrammar):
         Returns True if all grammar-constrained tokens were accepted.
         Tokens after termination are ignored. Returns False if the FSM
         failed to advance.
+
+        Grammar graceful degradation (Gonka): when a token is rejected (e.g.
+        enforced tokens from validation replay that conflict with the
+        grammar FSM), grammar enforcement is disabled for the rest of
+        this request instead of causing a crash.
         """
         if self._is_terminated:
             return True
-        for num_accepted, token in enumerate(tokens):
+        if self._grammar_failed:
+            return True
+        for token in tokens:
             if not self.matcher.accept_token(token):
-                if num_accepted:
-                    self.matcher.rollback(num_accepted)
-                    self.num_processed_tokens -= num_accepted
-                    self._is_terminated = self.matcher.is_terminated()
-                return False
+                logger.warning(
+                    "Grammar rejected token %d for request %s. "
+                    "Disabling grammar enforcement for this request "
+                    "(token may be from enforced replay).",
+                    token,
+                    request_id,
+                )
+                self._grammar_failed = True
+                return True
             self.num_processed_tokens += 1
             self._is_terminated = self.matcher.is_terminated()
             if self._is_terminated:
@@ -283,6 +295,9 @@ class XgrammarGrammar(StructuredOutputGrammar):
         """
         if self._is_terminated:
             return []
+        if self._grammar_failed:
+            # A failed matcher must not reject speculative tokens.
+            return list(tokens)
 
         accepted_tokens = []
         for token in tokens:
@@ -298,17 +313,24 @@ class XgrammarGrammar(StructuredOutputGrammar):
         return accepted_tokens
 
     def rollback(self, num_tokens: int) -> None:
+        if self._grammar_failed:
+            return
         self.matcher.rollback(num_tokens)
         self.num_processed_tokens -= num_tokens
         self._is_terminated = self.matcher.is_terminated()
 
     def fill_bitmask(self, bitmask: torch.Tensor, idx: int) -> None:
+        if self._grammar_failed:
+            # Clear the reused row; -1 allows every token.
+            bitmask[idx].fill_(-1)
+            return
         self.matcher.fill_next_token_bitmask(bitmask, idx)
 
     def is_terminated(self) -> bool:
         return self._is_terminated
 
     def reset(self):
+        self._grammar_failed = False
         self.matcher.reset()
         self.num_processed_tokens = 0
         self._is_terminated = False

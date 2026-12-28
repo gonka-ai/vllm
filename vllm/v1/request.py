@@ -30,6 +30,7 @@ from vllm.v1.utils import ConstantList
 
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
+    from vllm.poc.poc_params import PoCParams
     from vllm.v1.core.kv_cache_utils import BlockHash
 
 
@@ -67,6 +68,7 @@ class Request:
         prompt_token_ids: list[int] | np.ndarray | None,
         sampling_params: SamplingParams | None,
         pooling_params: PoolingParams | None,
+        poc_params: "PoCParams | None" = None,
         client_index: int = 0,
         arrival_time: float | None = None,
         prompt_embeds: torch.Tensor | None = None,
@@ -90,6 +92,7 @@ class Request:
         self.priority = priority
         self.sampling_params = sampling_params
         self.pooling_params = pooling_params
+        self.poc_params = poc_params
         self.lora_request = lora_request
         self.structured_output_request = StructuredOutputRequest.from_sampling_params(
             sampling_params
@@ -115,7 +118,11 @@ class Request:
         # prompt, reported to the decode instance in kv_transfer_params.
         self.mrope_position_delta: int | None = None
 
-        if pooling_params is not None:
+        if poc_params is not None:
+            assert sampling_params is None and pooling_params is None
+            # PoC stepping/finish driven by the scheduler PoC branch.
+            self.max_tokens = 1
+        elif pooling_params is not None:
             # Pooling models.
             self.max_tokens = 1
         elif sampling_params is not None:
@@ -277,6 +284,7 @@ class Request:
             mm_features=request.mm_features,
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,
+            poc_params=getattr(request, "poc_params", None),
             arrival_time=request.arrival_time,
             lora_request=request.lora_request,
             cache_salt=request.cache_salt,
@@ -374,6 +382,12 @@ class Request:
         0 when the request skips cache reads, the first scored prompt row for
         prompt scoring, or None when unbounded.
         See docs/training/prompt_token_id_logprobs.md."""
+        if self.poc_params is not None:
+            # A PoC prompt is generated in-model in one atomic prefill and its
+            # decode chain starts from that prefill's snap. A prefix hit (its
+            # own blocks after a preemption) would skip the prefill and shift
+            # the step arithmetic, so PoC rows never read the prefix cache.
+            return 0
         params = self.sampling_params or self.pooling_params
         if params is not None and params.skip_reading_prefix_cache:
             return 0
