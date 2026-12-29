@@ -17,6 +17,7 @@ from vllm.v1.sample.ops.topk_topp_sampler import (
     xpu_sample,
     xpu_sampler_supported,
 )
+from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
@@ -86,6 +87,9 @@ class Sampler:
             TraceReplayState(req_states) if enable_trace_replay else None
         )
         self.enforced_tokens_state = EnforcedTokensState(req_states)
+        # Whether a request's logprobs come from its processed logits:
+        # SamplingParams.logprobs_mode, else the deployment's mode.
+        self.processed_logprobs = UvaBackedTensor(max_num_reqs, dtype=torch.bool)
         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
@@ -109,6 +113,9 @@ class Sampler:
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
 
+        self.processed_logprobs.np[req_idx] = (
+            sampling_params.logprobs_mode or self.logprobs_mode
+        ) in PROCESSED_LOGPROBS_MODES
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
             self.trace_replay_state.add_request(req_idx, sampling_params)
@@ -116,6 +123,7 @@ class Sampler:
 
     def apply_staged_writes(self) -> None:
         self.sampling_states.apply_staged_writes()
+        self.processed_logprobs.copy_to_uva()
         for processor in self.logits_processors:
             processor.apply_staged_writes()
         self.thinking_budget_state.apply_staged_writes()
@@ -123,6 +131,22 @@ class Sampler:
         if self.trace_replay_state is not None:
             self.trace_replay_state.apply_staged_writes()
         self.enforced_tokens_state.apply_staged_writes()
+
+    def select_logprobs_logits(
+        self,
+        logits: torch.Tensor,
+        processed_logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+    ) -> torch.Tensor:
+        """The logits each row's logprobs are computed from, raw or processed."""
+        is_processed = self.processed_logprobs.np[idx_mapping_np]
+        if is_processed.all():
+            return processed_logits
+        if processed_logits is logits or not is_processed.any():
+            return logits
+        mask = self.processed_logprobs.gpu[expanded_idx_mapping]
+        return torch.where(mask.unsqueeze(-1), processed_logits, logits)
 
     def get_logprobs_dims(self, idx_mapping_np: np.ndarray) -> tuple[int, int] | None:
         """(num_logprobs, max_per_req_token_ids) for the given requests, or
@@ -177,8 +201,9 @@ class Sampler:
 
         if logprobs_dims is not None:
             num_logprobs, max_per_req_token_ids = logprobs_dims
-            if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
-                logits = processed_logits
+            logits = self.select_logprobs_logits(
+                logits, processed_logits, expanded_idx_mapping, idx_mapping_np
+            )
             expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
             cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
             logprobs_tensors = compute_topk_scores(
@@ -245,7 +270,8 @@ class Sampler:
     ) -> torch.Tensor:
         needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
         if not needs_processing and not (
-            envs.VLLM_BATCH_INVARIANT and self.logprobs_mode in PROCESSED_LOGPROBS_MODES
+            envs.VLLM_BATCH_INVARIANT
+            and self.processed_logprobs.np[idx_mapping_np].any()
         ):
             return logits
 
@@ -325,7 +351,7 @@ class Sampler:
         # logprobs need to be returned for any requests.
         fused_sampler_eligible = not (
             (top_k is None and top_p is None)
-            or (return_logprobs and self.logprobs_mode in PROCESSED_LOGPROBS_MODES)
+            or (return_logprobs and self.processed_logprobs.np[idx_mapping_np].any())
             or self.sampling_states.any_greedy(idx_mapping_np)
             or self.sampling_states.any_explicit_seed(idx_mapping_np)
         )

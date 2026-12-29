@@ -75,6 +75,15 @@ def test_iter_request_chunks_preserves_request_boundaries():
     ]
 
 
+def _fork_hooks(logprobs_mode: str) -> dict:
+    """No enforced tokens; every request uses the deployment's logprobs mode."""
+    processed = logprobs_mode in PROCESSED_LOGPROBS_MODES
+    return {
+        "enforced_tokens_state": SimpleNamespace(apply_to_verified=lambda *_: None),
+        "select_logprobs_logits": lambda raw, done, *_: done if processed else raw,
+    }
+
+
 @pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="Requires CUDA, ROCm or XPU",
@@ -93,6 +102,7 @@ def test_chunked_scores_match_full_batch(
             logprobs_mode=logprobs_mode,
             return_sampling_mask=False,
             logprob_token_ids_state=None,
+            **_fork_hooks(logprobs_mode),
         ),
         num_speculative_steps=3,
     )
@@ -182,6 +192,7 @@ def test_logprob_token_ids_without_topk_logprobs(logprobs_mode: str):
             logprobs_mode=logprobs_mode,
             return_sampling_mask=False,
             logprob_token_ids_state=token_ids_state,
+            **_fork_hooks(logprobs_mode),
         ),
         num_speculative_steps=3,
     )
@@ -254,6 +265,7 @@ def _make_sampler_with_token_ids(
         return_sampling_mask=False,
         logprob_token_ids_state=token_ids_state,
         sampling_states=SimpleNamespace(max_num_logprobs=lambda _idx: num_logprobs),
+        **_fork_hooks(logprobs_mode),
     )
     sampler.get_logprobs_dims = MethodType(Sampler.get_logprobs_dims, sampler)
     return sampler
@@ -431,6 +443,7 @@ def test_replay_on_off_preserves_rejection_sampling_and_rng(monkeypatch):
         apply_sampling_params=lambda logits, *_: logits,
         trace_replay_state=None,
         may_mask_logits=np.zeros(num_reqs, dtype=bool),
+        **_fork_hooks("processed_logprobs"),
     )
     rejection_sampler = _make_rejection_sampler(sampler, num_speculative_steps)
     pos = torch.arange(12, dtype=torch.int32, device=device)

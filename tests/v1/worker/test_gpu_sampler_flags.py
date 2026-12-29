@@ -199,3 +199,30 @@ def test_logits_processing_cache_only_checks_active_requests():
 
     assert not np.any(sampler.needs_logits_processing[sampling_only])
     assert np.any(sampler.needs_logits_processing[with_processing])
+
+
+def test_logprobs_mode_is_per_request():
+    """In one batch, SamplingParams.logprobs_mode picks raw or processed logits for
+    each row; without it the row follows the deployment."""
+    sampler = _make_sampler()  # deployment mode: raw_logprobs
+    for slot, mode in enumerate(["processed_logprobs", None, "raw_logprobs"]):
+        sampler.add_request(slot, SamplingParams(logprobs_mode=mode, logprobs=1))
+    sampler.apply_staged_writes()
+    raw = torch.zeros(3, VOCAB_SIZE, device=DEVICE)
+    processed = raw + 1
+
+    def pick(slots, done=processed):
+        idx = np.array(slots, dtype=np.int32)
+        rows = torch.arange(len(slots), device=DEVICE)
+        return sampler.select_logprobs_logits(
+            raw[rows], done[rows], torch.tensor(slots, device=DEVICE), idx
+        )[:, 0].tolist()
+
+    assert pick([1, 0, 2]) == [0, 1, 0]
+    assert pick([0]) == [1]
+    assert pick([2, 1]) == [0, 0]
+
+    # A slot forgets the mode of the request it held before.
+    sampler.add_request(0, SamplingParams())
+    sampler.apply_staged_writes()
+    assert pick([0]) == [0]
