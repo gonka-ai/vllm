@@ -1537,7 +1537,7 @@ def test_poc_steps_get_their_own_one_token_graphs(monkeypatch):
         desc = manager.dispatch(num_reqs, num_reqs, 1, 0, max_query_len=1, poc=True)
         assert desc.poc
         assert desc.cg_mode == CUDAGraphMode.FULL
-        assert desc.num_reqs >= num_reqs
+        assert desc.num_reqs is not None and desc.num_reqs >= num_reqs
 
     prefill = manager.dispatch(2, 512, None, 0, max_query_len=256, poc=True)
     assert prefill.poc
