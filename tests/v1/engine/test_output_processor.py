@@ -56,7 +56,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
-from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -2207,3 +2207,34 @@ def test_aux_objects_reach_the_final_output(output_kind: RequestOutputKind):
     assert isinstance(final.outputs, list)
     assert final.outputs[0].token_ids == [10, 11]
     assert final.outputs[0].aux_objects == listing
+
+
+def test_delta_output_forgets_sent_logprobs():
+    processor = OutputProcessor(tokenizer=None, collect_stats=False)
+    request = EngineCoreRequest(
+        request_id="r",
+        external_req_id="r",
+        prompt_token_ids=[1],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            logprobs=0, detokenize=False, output_kind=RequestOutputKind.DELTA
+        ),
+        pooling_params=None,
+    )
+    processor.add_request(request, prompt=None)
+
+    for token_id in range(20):
+        logprobs = LogprobsLists(
+            np.array([[token_id]]), np.array([[-0.5]]), np.array([1]), [0]
+        )
+        step = EngineCoreOutput("r", [token_id])
+        [output] = processor.process_outputs(
+            [step], packed_logprobs=logprobs
+        ).request_outputs
+        assert [list(entry) for entry in output.outputs[0].logprobs] == [[token_id]]
+
+    assert len(processor.request_states["r"].logprobs_processor.logprobs) == 4

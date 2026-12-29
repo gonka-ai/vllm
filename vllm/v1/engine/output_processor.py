@@ -537,13 +537,17 @@ class RequestState:
             token_ids = self.detokenizer.output_token_ids
 
         # Prepare logprobs, based on delta mode
-        logprobs = self.logprobs_processor.logprobs
+        logprobs = history = self.logprobs_processor.logprobs
         if delta and logprobs:
             num_new_tokens = len(token_ids)
             # Avoid [-0:], which returns the full accumulated history when a
             # delta contains no new token IDs. [:0] preserves the concrete
             # list or FlatLogprobs representation while returning no entries.
             logprobs = logprobs[-num_new_tokens:] if num_new_tokens else logprobs[:0]
+            if isinstance(history, list):
+                # Sent entries of long streams make GC block the event loop for
+                # seconds. Decoding the next token needs only the last 4.
+                del history[:-4]
 
         sampling_mask = None
         if (delta or finished) and self.sampling_mask_chunks:
