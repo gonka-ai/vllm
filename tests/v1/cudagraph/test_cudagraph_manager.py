@@ -208,6 +208,7 @@ def _make_spec_decode_manager(
     dynamic_spec_schedule: list[tuple[int, int, int]] | None = None,
     max_num_seqs: int = 8,
     use_kda_recoverssm: bool = False,
+    poc_graphs: bool = False,
 ) -> gpu_cudagraph_utils.CudaGraphManager:
     monkeypatch.setattr(
         gpu_cudagraph_utils,
@@ -230,6 +231,7 @@ def _make_spec_decode_manager(
         device=torch.device("cpu"),
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         decode_query_len=decode_query_len,
+        poc_graphs=poc_graphs,
     )
     manager._graphs_captured = True
     return manager
@@ -399,3 +401,43 @@ def test_divisor_query_len_dispatch_is_unchanged(
         assert desc.cg_mode == CUDAGraphMode.FULL, num_tokens
         assert desc.num_tokens == expected, num_tokens
         assert desc.num_reqs == expected // decode_query_len, num_tokens
+
+
+def test_poc_steps_get_their_own_one_token_graphs(monkeypatch):
+    """Decode-PoC rows never draft, so with a speculator they need FULL graphs of
+    one token per row, which the chat graph set does not have."""
+    manager = _make_spec_decode_manager(monkeypatch, poc_graphs=True)
+
+    for num_reqs in range(1, 9):
+        desc = manager.dispatch(num_reqs, num_reqs, 1, 0, max_query_len=1, poc=True)
+        assert desc.poc
+        assert desc.cg_mode == CUDAGraphMode.FULL
+        assert desc.num_reqs >= num_reqs
+
+    prefill = manager.dispatch(2, 512, None, 0, max_query_len=256, poc=True)
+    assert prefill.poc
+    assert prefill.cg_mode == CUDAGraphMode.NONE
+
+
+def test_poc_graphs_leave_the_chat_dispatch_unchanged(monkeypatch):
+    manager = _make_spec_decode_manager(monkeypatch, poc_graphs=True)
+    stock = _make_spec_decode_manager(monkeypatch)
+
+    full_descs = manager._capture_descs[CUDAGraphMode.FULL]
+    assert [d for d in full_descs if not d.poc] == stock._capture_descs[
+        CUDAGraphMode.FULL
+    ]
+    for num_reqs in range(1, 9):
+        for query_len in (1, 2, _DECODE_QUERY_LEN):
+            for uniform in (query_len, None):
+                args = (num_reqs, num_reqs * query_len, uniform, 0)
+                desc = manager.dispatch(*args, max_query_len=query_len)
+                assert desc == stock.dispatch(*args, max_query_len=query_len)
+                assert not desc.poc
+
+
+def test_poc_step_uses_the_shared_graphs_of_a_compiled_forward(monkeypatch):
+    manager = _make_spec_decode_manager(monkeypatch, decode_query_len=1)
+    desc = manager.dispatch(4, 4, 1, 0, max_query_len=1, poc=True)
+    assert desc == manager.dispatch(4, 4, 1, 0, max_query_len=1)
+    assert desc.cg_mode == CUDAGraphMode.FULL and not desc.poc

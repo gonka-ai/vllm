@@ -32,7 +32,7 @@ import vllm.envs as envs
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
@@ -60,6 +60,7 @@ from vllm.multimodal.encoder_budget import (
     MultiModalBudget,
     get_dummy_encoder_profile_inputs,
 )
+from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
@@ -355,6 +356,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # For transferring state from execute_model to subsequent sample_tokens call.
         self.execute_model_state: ExecuteModelState | None = None
 
+        # Decode PoC. An uncompiled forward gets separate cudagraphs for PoC
+        # rows, under the same condition as in the V1 runner.
+        self._poc_bridge = None
+        self.poc_graphs = self.compilation_config.mode == CompilationMode.NONE
+
         # Expert parallelism load balancer.
         self.eplb = EPLBController(self.parallel_config, self.device)
         self.routed_experts_capturer: RoutedExpertsCapturer | None = None
@@ -422,6 +428,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     eplb_models_added = self.eplb.maybe_register_speculator(
                         self.speculator, self.speculative_config, load_dummy_weights
                     )
+            if not self.use_pp:
+                # This also patches the embedding a drafter may share with the
+                # target; extract() clears the PoC mask before drafting.
+                from gonka_poc.mixed.bridge import PoCRunnerBridge
+
+                self._poc_bridge = PoCRunnerBridge(self)
+                self._poc_bridge.load(self.model)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -721,6 +734,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
+            poc_graphs=self._poc_bridge is not None and self.poc_graphs,
         )
         if self.cache_config.kv_sharing_fast_prefill and self.pcp_manager is None:
             self.fast_prefill = FastPrefillHelper(
@@ -1039,6 +1053,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        poc_hook=(
+                            self._poc_bridge.set_active
+                            if self._poc_bridge is not None
+                            else None
+                        ),
                     )
                     if self.speculator is not None:
                         with use_workspace_lane(self._draft_workspace_lane):
@@ -1167,6 +1186,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.prompt_logprobs_worker.add_request(
                     req_id, req_index, new_req_data.sampling_params
                 )
+            elif new_req_data.poc_params is not None:
+                if self._poc_bridge is None:
+                    raise NotImplementedError(
+                        f"decode PoC request {req_id}: the V2 model runner does not "
+                        "support it with pipeline parallelism, set "
+                        "VLLM_USE_V2_MODEL_RUNNER=0"
+                    )
+                # A PoC row has no sampling params, but its slot still holds the
+                # sampling and prompt-logprobs state of the last request in it.
+                neutral = SamplingParams(temperature=0.0, max_tokens=1)
+                assert self.sampler is not None
+                self.sampler.add_request(req_index, prompt_len, neutral)
+                assert self.prompt_logprobs_worker is not None
+                self.prompt_logprobs_worker.add_request(req_id, req_index, neutral)
 
         if scheduler_output.scheduled_new_reqs:
             self.req_states.apply_staged_writes()
@@ -1682,6 +1715,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # Requests are registered; the step's PoC rows pick the cudagraphs that
+        # carry the PoC transforms.
+        poc_step = (
+            self._poc_bridge.pre_step(scheduler_output)
+            if self._poc_bridge is not None and not dummy_run
+            else False
+        )
+
         batch_desc, dp_sync = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1690,13 +1731,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            # The DP sync knows nothing about PoC graphs.
+            need_eager=is_profile or skip_compiled or (poc_step and self.dp_size > 1),
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
+            poc=poc_step,
         )
 
         if batch_desc.num_tokens == 0:
@@ -1897,6 +1940,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_tokens=input_batch.num_tokens,
         )
 
+        if self._poc_bridge is not None and not dummy_run:
+            # Writes the PoC buffers in place, so graph replay reads them too.
+            self._poc_bridge.pre_forward(
+                scheduler_output,
+                input_batch.positions,
+                scheduler_output.total_num_scheduled_tokens,
+                batch_view=(input_batch.num_reqs, input_batch.req_ids),
+            )
+
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
             # Use explicit cudagraph replay for FULL mode.
@@ -2045,9 +2097,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for states in aux_hidden_states
             ]
 
-        sampler_output, num_sampled, num_rejected = self.sample(
-            hidden_states, input_batch, grammar_output
+        poc_rows = (
+            self._poc_bridge.poc_row_indices(input_batch.req_ids)
+            if self._poc_bridge is not None
+            else []
         )
+        poc_only = bool(poc_rows) and len(poc_rows) == input_batch.num_reqs
+        if poc_only:
+            # PoC rows have no sampling semantics, but the emitted token becomes
+            # the next step's input id, and hash-routed MoE layers (DeepSeek-V4)
+            # pick experts by it. It must be 0, as on the V1 runner: a real
+            # sample is an argmax over noise and depends on the batch shape.
+            sampler_output = poc_sampler_output(input_batch.num_reqs, self.device)
+            num_sampled = sampler_output.num_sampled
+            num_rejected = sampler_output.num_rejected
+        else:
+            sampler_output, num_sampled, num_rejected = self.sample(
+                hidden_states, input_batch, grammar_output
+            )
+            if poc_rows:
+                blank_poc_rows(sampler_output, poc_rows)
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2077,6 +2146,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampled_token_ids=None,  # type: ignore
             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
             cudagraph_stats=cudagraph_stats,
+            poc_outputs=(
+                self._poc_bridge.extract(hidden_states)
+                if self._poc_bridge is not None
+                else None
+            ),
         )
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
@@ -2094,6 +2168,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # have no cached embeddings to gather.
         if (
             self.speculator is not None
+            and not poc_only
             and self.speculator.supports_mm_inputs
             and self.model_state.supports_mm_inputs
         ):
@@ -2120,7 +2195,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch.query_start_loc,
         )
 
-        if self.speculator is not None:
+        # PoC rows are never drafted for.
+        if self.speculator is not None and not poc_only:
             assert self.sampler is not None
             if isinstance(self.speculator, DraftModelSpeculator):
                 self.speculator.observe_verification(
@@ -2300,6 +2376,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @property
     def pcp_manager_cls(self) -> type[pcp.PCPManager]:
         return pcp.PCPManager
+
+
+def poc_sampler_output(num_reqs: int, device: torch.device) -> SamplerOutput:
+    """What a step of PoC rows reports: one token 0 per row, nothing rejected."""
+    return SamplerOutput(
+        sampled_token_ids=torch.zeros((num_reqs, 1), dtype=torch.int64, device=device),
+        logprobs_tensors=None,
+        num_nans=None,
+        num_sampled=torch.ones(num_reqs, dtype=torch.int32, device=device),
+        num_rejected=torch.zeros(num_reqs, dtype=torch.int32, device=device),
+    )
+
+
+def blank_poc_rows(output: SamplerOutput, rows: list[int]) -> None:
+    """``poc_sampler_output`` for the PoC rows of a batch with chat rows."""
+    assert output.num_sampled is not None and output.num_rejected is not None
+    idx = torch.tensor(rows, device=output.sampled_token_ids.device)
+    output.sampled_token_ids[idx] = 0
+    output.num_sampled[idx] = 1
+    output.num_rejected[idx] = 0
 
 
 class ExecuteModelState(NamedTuple):

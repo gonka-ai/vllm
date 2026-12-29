@@ -231,6 +231,7 @@ def _make_capture_runner(captured: bool) -> GPUModelRunner:
     runner.maybe_setup_dummy_loras = lambda _cfg: contextlib.nullcontext()
     runner.speculator = None
     runner.adaptive_verification = None
+    runner._poc_bridge = None
     runner.model = None
     runner.input_buffers = None
     runner.pcp_manager = None
