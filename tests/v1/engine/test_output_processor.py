@@ -5,6 +5,7 @@ import math
 import time
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from tests.v1.engine.utils import (
@@ -23,6 +24,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.v1.engine import (
     EngineCoreEvent,
     EngineCoreEventType,
+    EngineCoreOutput,
     EngineCoreOutputs,
     EngineCoreRequest,
     FinishReason,
@@ -33,6 +35,7 @@ from vllm.v1.engine.output_processor import (
     RequestState,
 )
 from vllm.v1.metrics.stats import IterationStats, SchedulerStats
+from vllm.v1.outputs import LogprobsLists
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
@@ -1448,3 +1451,32 @@ def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
             output_processor.abort_requests([request.request_id], internal=True)
         else:
             output_processor.abort_requests([request.external_req_id], internal=False)
+
+
+def test_delta_output_forgets_sent_logprobs():
+    processor = OutputProcessor(tokenizer=None, log_stats=False)
+    request = EngineCoreRequest(
+        request_id="r",
+        external_req_id="r",
+        prompt_token_ids=[1],
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        sampling_params=SamplingParams(
+            logprobs=0, detokenize=False, output_kind=RequestOutputKind.DELTA
+        ),
+        pooling_params=None,
+    )
+    processor.add_request(request, prompt=None)
+
+    for token_id in range(20):
+        logprobs = LogprobsLists(
+            np.array([[token_id]]), np.array([[-0.5]]), np.array([1])
+        )
+        step = EngineCoreOutput("r", [token_id], new_logprobs=logprobs)
+        [output] = processor.process_outputs([step]).request_outputs
+        assert [list(entry) for entry in output.outputs[0].logprobs] == [[token_id]]
+
+    assert len(processor.request_states["r"].logprobs_processor.logprobs) == 4
