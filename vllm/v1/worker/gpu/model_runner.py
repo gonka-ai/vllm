@@ -1435,9 +1435,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             elif new_req_data.poc_params is not None:
                 if self._poc_bridge is None:
                     raise NotImplementedError(
-                        f"decode PoC request {req_id}: the V2 model runner does not "
-                        "support it with pipeline parallelism, set "
-                        "VLLM_USE_V2_MODEL_RUNNER=0"
+                        f"decode PoC request {req_id}: not supported with "
+                        "pipeline parallelism"
                     )
                 # A PoC row has no sampling params, but its slot still holds the
                 # sampling and prompt-logprobs state of the last request in it.
@@ -2800,7 +2799,7 @@ def poc_sampler_output(num_reqs: int, device: torch.device) -> SamplerOutput:
 
 
 def blank_poc_rows(output: SamplerOutput, rows: list[int]) -> None:
-    """``poc_sampler_output`` for the PoC rows of a batch with chat rows."""
+    """`poc_sampler_output` for the PoC rows of a batch with chat rows."""
     assert output.num_sampled is not None and output.num_rejected is not None
     idx = torch.tensor(rows, device=output.sampled_token_ids.device)
     output.sampled_token_ids[idx] = 0

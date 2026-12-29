@@ -13,12 +13,12 @@ MAX_ENFORCED_IDS = MAX_ENFORCED_TOKENS + 1
 
 
 class EnforcedTokensState:
-    """Per-request state for validation replay (``enforced_token_ids``).
+    """Per-request state for validation replay (`enforced_token_ids`).
 
-    At output step ``s`` the sampled token is replaced by ``ids[s]`` (``ids[-1]``
+    At output step `s` the sampled token is replaced by `ids[s]` (`ids[-1]`
     once past the end), matching the V1 sampler. Logprobs still come from the
     model's own distribution because the override runs before they are computed.
-    The step is derived from GPU state (``total_len - prompt_len``), so no CPU
+    The step is derived from GPU state (`total_len - prompt_len`), so no CPU
     synchronization is needed.
     """
 
@@ -41,14 +41,14 @@ class EnforcedTokensState:
         return self._num_ids.gpu
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
-        ids = sampling_params.enforced_token_ids
-        if ids is not None and len(ids) > MAX_ENFORCED_IDS:
+        # An empty list clears whatever the slot held before.
+        ids = sampling_params.enforced_token_ids or []
+        if len(ids) > MAX_ENFORCED_IDS:
             raise ValueError(
                 f"enforced_token_ids has {len(ids)} ids, "
                 f"the limit is {MAX_ENFORCED_IDS}"
             )
-        # An empty list or None clears whatever the slot held before.
-        n = len(ids) if ids else 0
+        n = len(ids)
         self._num_ids.np[req_idx] = n
         self.has_ids[req_idx] = n > 0
         if n:
@@ -109,7 +109,7 @@ def apply_enforced_tokens(
     total_len: torch.Tensor,  # [max_num_reqs], int32
     prompt_len: torch.Tensor,  # [max_num_reqs], int32
 ) -> None:
-    """Overwrite ``sampled`` in place with the enforced token of this step."""
+    """Overwrite `sampled` in place with the enforced token of this step."""
     valid = idx_mapping >= 0
     req = idx_mapping.clamp(min=0).long()
     count = num_ids[req].long()

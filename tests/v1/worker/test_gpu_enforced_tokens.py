@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for Model Runner V2 enforced tokens (validation replay).
 
-A request with ``SamplingParams.enforced_token_ids`` must emit ``ids[s]`` at
-output step ``s`` (``ids[-1]`` past the end), as in the V1 sampler. The step is
-``total_len - prompt_len``. The kernels of ``Sampler.__call__`` are monkeypatched.
+A request with `SamplingParams.enforced_token_ids` must emit `ids[s]` at
+output step `s` (`ids[-1]` past the end), as in the V1 sampler. The step is
+`total_len - prompt_len`. The kernels of `Sampler.__call__` are monkeypatched.
 """
 
 from types import SimpleNamespace
@@ -17,6 +17,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.states import RequestState
+from vllm.validation import MAX_ENFORCED_TOKENS, validate_enforced_token_ids
 
 if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip("GPU model runner V2 requires CUDA or XPU.", allow_module_level=True)
@@ -235,6 +236,7 @@ def _verify_with_fake_kernel(ids_by_req, steps, sampled, num_sampled):
     rejection_sampler.sampler = SimpleNamespace(
         enforced_tokens_state=state,
         logprobs_mode="raw_logprobs",
+        select_logprobs_logits=lambda raw, *_: raw,
         return_sampling_mask=False,
     )
     rejection_sampler.enable_adaptive_verification = False
@@ -303,3 +305,9 @@ def test_v2_enforced_tokens_marker():
     from vllm import validation
 
     assert validation.V2_ENFORCED_TOKENS is True
+
+
+def test_api_refuses_a_replay_longer_than_the_sampler_buffer():
+    validate_enforced_token_ids([1] * MAX_ENFORCED_TOKENS, vocab_size=4)
+    with pytest.raises(ValueError, match="the limit is"):
+        validate_enforced_token_ids([1] * (MAX_ENFORCED_TOKENS + 1), vocab_size=4)

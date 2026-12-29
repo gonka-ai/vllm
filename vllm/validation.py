@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Enforced-token support for Gonka inference validation."""
 
-from typing import Any
-
 from pydantic import BaseModel, Field
 
 # Bound replay work; request-body limits belong to the proxy.
@@ -45,15 +43,6 @@ class EnforcedTokens(BaseModel):
         for token in self.tokens:
             token.encode(tokenizer)
 
-    @classmethod
-    def from_content(cls, content: list[dict[str, Any]]) -> "EnforcedTokens":
-        tokens = []
-        for position in content:
-            token = position["token"]
-            top_tokens = [x["token"] for x in position["top_logprobs"]]
-            tokens.append(EnforcedToken(token=token, top_tokens=top_tokens))
-        return cls(tokens=tokens)
-
     def get_enforced_token_ids(self) -> list[int]:
         token_ids = [token.token_id for token in self.tokens]
         if not token_ids or any(token_id is None for token_id in token_ids):
@@ -64,13 +53,13 @@ class EnforcedTokens(BaseModel):
         """Classify original inference logprobs mode from top_token_ids.
 
         In processed-logprobs results, empty top-k slots are padded with the
-        lowest vocab IDs (0-3 for Qwen: ``!``, ``"``, ``#``, ``$``) at
+        lowest vocab IDs (0-3 for Qwen: `!`, `"`, `#`, `$`) at
         logprob -9999. This makes ~75% of top_token_ids entries < 4.
         In raw-logprobs results, only ~0.2% of entries are < 4.
 
         Must be called after encode().
 
-        Returns ``'raw_logprobs'``, ``'processed_logprobs'``, or ``None``
+        Returns `'raw_logprobs'`, `'processed_logprobs'`, or `None`
         if there is insufficient data (fewer than 10 top-token entries).
         """
         total = 0
@@ -87,7 +76,12 @@ class EnforcedTokens(BaseModel):
 
 
 def validate_enforced_token_ids(token_ids: list[int], vocab_size: int) -> None:
-    """Reject replay ids that cannot be embedded."""
+    """Reject a replay the engine cannot run: the V2 sampler raises inside the
+    engine step on a list longer than its buffer."""
+    if len(token_ids) > MAX_ENFORCED_TOKENS:
+        raise ValueError(
+            f"{len(token_ids)} enforced tokens, the limit is {MAX_ENFORCED_TOKENS}"
+        )
     for position, token_id in enumerate(token_ids):
         if (
             isinstance(token_id, bool)
