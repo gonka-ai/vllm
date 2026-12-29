@@ -330,6 +330,33 @@ def test_drafting_uses_a_separate_noise_stream():
     assert torch.equal(draft, _sample(logits, NUM_SAMPLES, is_drafting=True))
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="torch's CUDA layout")
+@pytest.mark.parametrize("seed", [0, 4294967301, 2**63 - 1])
+def test_prompt_len_selects_the_noise_of_the_v1_sampler(seed: int):
+    """V1 samples argmax(probs / q), q = exponential_ of a generator seeded once
+    per request. An inference validator recomputes q, so V2 must draw the same."""
+    steps, vocab, prompt_len = 64, 100_000, 7
+    logits = 2 * torch.randn(steps, vocab, device=DEVICE)
+    generator = torch.Generator(device=DEVICE).manual_seed(seed)
+    want = [
+        (row.softmax(-1) / torch.empty_like(row).exponential_(generator=generator))
+        .argmax()
+        .item()
+        for row in logits
+    ]
+    got = gumbel_sample(
+        logits,
+        torch.ones(steps, dtype=torch.int32, device=DEVICE),
+        torch.ones(2, device=DEVICE),
+        torch.tensor([0, seed], dtype=torch.int64, device=DEVICE),
+        torch.arange(steps, device=DEVICE) + prompt_len - 1,
+        apply_temperature=False,
+        is_drafting=False,
+        prompt_len=torch.tensor([0, prompt_len], dtype=torch.int32, device=DEVICE),
+    )
+    assert got.tolist() == want
+
+
 # ----------------------------- Edge cases ----------------------------------
 
 

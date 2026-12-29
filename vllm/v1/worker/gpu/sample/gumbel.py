@@ -169,6 +169,30 @@ def _log1p_neg_stable(value):
 
 
 @triton.jit
+def tl_torch_gumbel(seed, step, keys, USE_FP64: tl.constexpr):
+    """Gumbel noise from torch's V1 seeded exponential noise.
+
+    torch's `exponential_` on one vocab row is Philox4x32-10 keyed by the 32-bit
+    halves of the seed, with counter (step_lo, step_hi, token, 0); the first
+    output word is the uniform draw. `step` is the output index of the sampled
+    token. The V1 sampler argmaxes probs / q, which is logit - log(q) + const,
+    so the noise is -log(q).
+    """
+    token = keys.to(tl.uint32)
+    _0 = token * 0
+    step_lo = step.to(tl.uint32)
+    step_hi = (step >> 32).to(tl.uint32)
+    word, _, _, _ = tl.philox(seed, _0 + step_lo, _0 + step_hi, token, _0)
+    # curand_uniform: (0, 1], computed in fp32.
+    u = word.to(tl.float32) * 2.3283064365386963e-10 + 1.1641532182693481e-10
+    if USE_FP64:
+        u = u.to(tl.float64)
+    # torch clamps log(u) to -eps/2 for u >= 1 - eps/2, eps = 2**-23.
+    q = tl.where(u >= 0.99999994039535522, 5.9604644775390625e-08, -tl.log(u))
+    return -tl.log(q)
+
+
+@triton.jit
 def gumbel_noised_argmax(
     logits,
     keys,
@@ -179,12 +203,14 @@ def gumbel_noised_argmax(
     IS_DRAFTING: tl.constexpr,
     USE_FP64: tl.constexpr,
     APPLY_TEMPERATURE: tl.constexpr = True,
+    step=None,
 ):
     """Argmax of logits under Gumbel-max sampling, or plain argmax at temp 0.
 
     `keys` indexes the noise, so the same token draws the same noise wherever it
     appears; `pos` and `seed` place the draw in the request's stream, which is
-    what lets a draft and its verification agree.
+    what lets a draft and its verification agree. A draw given `step` (the
+    output index of the sampled token) uses torch's V1 noise instead.
     """
     if temp != 0.0 and APPLY_TEMPERATURE:
         # Match the behavior of _temperature_kernel: if that kernel uses
@@ -196,17 +222,21 @@ def gumbel_noised_argmax(
     if USE_FP64:
         logits = logits.to(tl.float64)
     if temp != 0.0:
-        if IS_DRAFTING:
-            pos = pos + _DRAFT_NOISE_SALT
-        if USE_FP64:
-            u = murmur3_uniform64(seed, pos, keys)
-            gumbel_noise = -tl.log(-tl.log(u))
+        if step is not None:
+            gumbel_noise = tl_torch_gumbel(seed, step, keys, USE_FP64=USE_FP64)
         else:
-            u = murmur3_uniform32(seed, pos, keys)
-            # Draw the large-noise tail (which decides the argmax winner) from
-            # u -> 0, where fp32 has fine resolution. Avoid backend-specific
-            # log1p while preserving precision in the winning tail.
-            gumbel_noise = -tl.log(-_log1p_neg_stable(u))
+            if IS_DRAFTING:
+                pos = pos + _DRAFT_NOISE_SALT
+            if USE_FP64:
+                u = murmur3_uniform64(seed, pos, keys)
+                gumbel_noise = -tl.log(-tl.log(u))
+            else:
+                u = murmur3_uniform32(seed, pos, keys)
+                # Draw the large-noise tail (which decides the argmax winner)
+                # from u -> 0, where fp32 has fine resolution. Avoid
+                # backend-specific log1p while preserving precision in the
+                # winning tail.
+                gumbel_noise = -tl.log(-_log1p_neg_stable(u))
         logits = tl.where(mask, logits + gumbel_noise, float("-inf"))
 
     return tl.max(logits, axis=0, return_indices=True)
@@ -235,6 +265,7 @@ def gumbel_block_argmax(
     APPLY_TEMPERATURE: tl.constexpr,
     USE_FP64: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr = False,
+    prompt_len_ptr=None,
 ):
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
     is_valid_req = req_state_idx >= 0
@@ -273,6 +304,11 @@ def gumbel_block_argmax(
     pos = tl.load(pos_ptr + token_idx)
     if logits_cache_ptr is not None:
         seed = spec_step_seed(seed, col)
+    step = None
+    if prompt_len_ptr is not None:
+        # pos is the position before the sampled token.
+        prompt_len = tl.load(prompt_len_ptr + req_state_idx, mask=is_valid_req, other=0)
+        step = pos + 1 - prompt_len.to(tl.int64)
     return gumbel_noised_argmax(
         logits,
         block,
@@ -283,6 +319,7 @@ def gumbel_block_argmax(
         IS_DRAFTING=IS_DRAFTING,
         USE_FP64=USE_FP64,
         APPLY_TEMPERATURE=APPLY_TEMPERATURE,
+        step=step,
     )
 
 
@@ -309,6 +346,7 @@ def _gumbel_sample_kernel(
     seeds_ptr,
     pos_ptr,
     temp_ptr,
+    prompt_len_ptr,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
@@ -353,6 +391,7 @@ def _gumbel_sample_kernel(
         APPLY_TEMPERATURE=APPLY_TEMPERATURE,
         USE_FP64=USE_FP64,
         PER_TOKEN_COL=PER_TOKEN_COL,
+        prompt_len_ptr=prompt_len_ptr,
     )
     token_id = block_idx * BLOCK_SIZE + idx
     tl.store(local_argmax_ptr + token_idx * local_argmax_stride + block_idx, token_id)
@@ -404,7 +443,13 @@ def gumbel_sample(
     logits_cache_source: torch.Tensor | None = None,
     logits_cache_row_mapping: torch.Tensor | None = None,  # [max_num_reqs]
     bias: torch.Tensor | None = None,  # [num_tokens, vocab_size]
+    prompt_len: torch.Tensor | None = None,  # [max_num_reqs]
 ) -> torch.Tensor:
+    """Gumbel-max sample each row.
+
+    With `prompt_len`, the draw uses torch's V1 seeded noise at output step
+    pos + 1 - prompt_len; without it, the V2 stream keyed by pos.
+    """
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
@@ -468,6 +513,7 @@ def gumbel_sample(
         seed,
         pos,
         temperature,
+        prompt_len,
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
         IS_DRAFTING=is_drafting,
