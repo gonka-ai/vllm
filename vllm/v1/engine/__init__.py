@@ -205,7 +205,6 @@ class EngineCoreOutput(
     request_id: str
     new_token_ids: list[int]
 
-    new_logprobs: LogprobsLists | None = None
     new_prompt_logprobs_tensors: LogprobsTensors | None = None
 
     pooling_output: torch.Tensor | None = None
@@ -280,6 +279,11 @@ class EngineCoreOutputs(
     # In DP case, used to signal that a request was received for an
     # "old" wave, so the next wave needs to be started in other engines.
     start_wave: int | None = None
+
+    # The outputs' sample logprobs, gathered into one batch by the scheduler:
+    # each output's rows in output order, with its first row in
+    # cu_num_generated_tokens; slice_request(i) gives output i's rows.
+    packed_logprobs: LogprobsLists | None = None
 
     def __post_init__(self):
         if self.timestamp == 0.0:

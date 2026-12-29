@@ -39,7 +39,7 @@ from vllm.v1.metrics.stats import (
     RequestStateStats,
     SchedulerStats,
 )
-from vllm.v1.outputs import SamplingMaskLists
+from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
 if TYPE_CHECKING:
     from vllm.v1.engine.admission_control import SharedAdmissionStats
@@ -642,6 +642,8 @@ class OutputProcessor:
         engine_core_outputs: list[EngineCoreOutput],
         engine_core_timestamp: float | None = None,
         iteration_stats: IterationStats | None = None,
+        packed_logprobs: LogprobsLists | None = None,
+        first_output_idx: int = 0,
     ) -> OutputProcessorOutput:
         """
         Process the EngineCoreOutputs:
@@ -667,7 +669,9 @@ class OutputProcessor:
 
         request_outputs: list[RequestOutput | PoolingRequestOutput] = []
         reqs_to_abort: list[str] = []
-        for engine_core_output in engine_core_outputs:
+        for output_idx, engine_core_output in enumerate(
+            engine_core_outputs, first_output_idx
+        ):
             req_id = engine_core_output.request_id
             req_state = self.request_states.get(req_id)
             if req_state is None:
@@ -739,7 +743,9 @@ class OutputProcessor:
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
-                req_state.logprobs_processor.update_from_output(engine_core_output)
+                req_state.logprobs_processor.update_from_output(
+                    engine_core_output, packed_logprobs, output_idx
+                )
 
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(
