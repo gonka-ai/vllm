@@ -24,7 +24,7 @@ RUN INSTALLED=$(python3 -c "import vllm; print(vllm.__version__)") \
 
 # The plugin, pinned to a commit or a tag.
 ARG GONKA_POC_REPO=gonka-ai/gonka-vllm-plugins
-ARG GONKA_POC_REF=cc936154560bdb08a81078555857ae5050c1eb1c
+ARG GONKA_POC_REF=c33ef2ef0698e89377f14ead7c79f6aba3b90f9b
 RUN pip install --no-cache-dir --no-deps \
       "gonka-poc @ https://github.com/${GONKA_POC_REPO}/archive/${GONKA_POC_REF}.tar.gz" \
     && pip install --no-cache-dir "aiohttp>=3.9" "scipy>=1.10"
