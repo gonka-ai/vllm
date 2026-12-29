@@ -384,8 +384,6 @@ class AsyncLLM(EngineClient):
             raise EngineDeadError()
 
         if poc_params is not None:
-            # PoC emits its artifact ONCE: a single finished output (0.20 path).
-            queue = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, request_id)
             request = EngineCoreRequest(
                 request_id=request_id,
                 # Dummy tokens (seq_len): PoC rides the graphed input_ids path;
@@ -405,6 +403,11 @@ class AsyncLLM(EngineClient):
             )
             self.input_processor.assign_request_id(request)
             self._run_output_handler()
+            # PoC emits its artifact ONCE: a single finished output (0.20 path).
+            # The collector needs the internal id: generate() aborts by it.
+            queue = RequestOutputCollector(
+                RequestOutputKind.FINAL_ONLY, request.request_id
+            )
             await self._add_request(request, None, None, 0, queue)
             return queue
 

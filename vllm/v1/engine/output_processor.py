@@ -260,6 +260,9 @@ class RequestState:
             n = None
             temperature = None
             output_kind = RequestOutputKind.FINAL_ONLY
+            # One final output, so an interval does not apply, and
+            # make_request_output() would need a detokenizer for it.
+            stream_interval = 1
         else:
             logprobs_processor = None
             detokenizer = None
