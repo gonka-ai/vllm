@@ -151,6 +151,41 @@ def test_duplicate_stop_token_ids_are_deduplicated_in_order():
     assert params.all_stop_token_ids == {7, 9, 42}
 
 
+def test_stop_token_ids_count_cap_rejects_oversized_list():
+    with pytest.raises(VLLMValidationError, match="Too many stop_token_ids"):
+        SamplingParams(stop_token_ids=list(range(200)))
+
+
+def test_stop_token_ids_count_cap_accepts_limit():
+    params = SamplingParams(stop_token_ids=list(range(128)))
+
+    assert len(params.stop_token_ids) == 128
+
+
+def test_min_tokens_stop_ids_including_eos_rejected():
+    # The V2 runner holds at most 128 stop ids per request for min_tokens.
+    params = SamplingParams(stop_token_ids=list(range(128)), min_tokens=4)
+
+    with pytest.raises(VLLMValidationError, match="including EOS"):
+        params.update_from_generation_config({}, eos_token_id=1000)
+
+
+def test_min_tokens_stop_ids_including_eos_accepts_limit():
+    params = SamplingParams(stop_token_ids=list(range(127)), min_tokens=4)
+
+    params.update_from_generation_config({}, eos_token_id=1000)
+
+    assert len(params.all_stop_token_ids) == 128
+
+
+def test_stop_ids_over_limit_with_eos_accepted_without_min_tokens():
+    params = SamplingParams(stop_token_ids=list(range(128)))
+
+    params.update_from_generation_config({"eos_token_id": [1000, 1001]}, 1000)
+
+    assert len(params.all_stop_token_ids) == 130
+
+
 # --- Bad words: dedup, and the tokenization pass is bounded ----------------
 
 
@@ -224,6 +259,33 @@ def test_bad_word_skips_empty_optional_prefixed_tokenization():
     params.update_from_tokenizer(EmptyPrefixedEncodingTokenizer())
 
     assert params.bad_words_token_ids == [[321]]
+
+
+def test_bad_words_count_cap_at_sampling_params():
+    with pytest.raises(VLLMValidationError, match="Too many bad_words"):
+        SamplingParams(bad_words=[f"bad{i}" for i in range(200)])
+
+
+class MultiTokenMockTokenizer:
+    max_token_id = 1024
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return list(range(10))
+
+
+def test_bad_words_total_token_limit_enforced_in_frontend():
+    params = SamplingParams(bad_words=[f"word{i}" for i in range(120)])
+
+    with pytest.raises(VLLMValidationError, match="Too many total bad word tokens"):
+        params.update_from_tokenizer(MultiTokenMockTokenizer())
+
+
+def test_bad_words_total_token_limit_accepts_limit():
+    params = SamplingParams(bad_words=[f"word{i}" for i in range(100)])
+
+    params.update_from_tokenizer(MultiTokenMockTokenizer())
+
+    assert sum(len(ids) for ids in params.bad_words_token_ids) == 1000
 
 
 # --- Beam search: beam width / n honor the sequence cap --------------------
